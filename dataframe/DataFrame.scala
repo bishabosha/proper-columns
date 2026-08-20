@@ -2,7 +2,6 @@ package ntdataframe
 
 import java.time.LocalDate
 import scala.reflect.ClassTag
-import scala.util.TupledFunction
 import scala.util.chaining.*
 import scala.collection.mutable
 
@@ -26,25 +25,7 @@ object DataFrame:
     if df.cols.isEmpty then return "Empty DataFrame"
     val shape = s"shape: (${df.len}, ${df.cols.size})"
 
-    val dataRows: IndexedSeq[IArray[String]] =
-      (0 until math.min(n, df.len)).map { i =>
-        df.cols
-          .zip(df.data)
-          .map: (col, data) =>
-            col.tag match
-              case given ClassTag[t10] =>
-                given DFShow[t10] = col.dfShow
-                if col.isDense then
-                  val arr = data.asInstanceOf[Array[t10]]
-                  arr(i)
-                    .ensuring(_ != null, s"de null at $i, ${col.name}, show: ${col.dfShow}")
-                    .show
-                else
-                  val sparse = data.asInstanceOf[SparseArr[t10]]
-                  sparse(i)
-                    .ensuring(_ != null, s"sp null at $i, ${col.name}")
-                    .show
-      }
+    val dataRows: IndexedSeq[IArray[String]] = df.rowStrings(0, n)
 
     // Calculate column widths
     val columnWidths: Seq[Int] = df.cols.zipWithIndex.map: (col, index) =>
@@ -102,9 +83,18 @@ object DataFrame:
   def col[T: {Ref as ref}]: ref.type = ref
   def group[D <: AnyNamedTuple, T](using ref: GRef[D, T]): ref.type = ref
 
-  final class GRef[D <: AnyNamedTuple, T]:
-    def key: NamedTuple.Map[D, GExpr] = Tuple(GKeys()).asInstanceOf
+  final class GRef[D <: AnyNamedTuple, T](arity: Int = 1):
+    def key: NamedTuple.Map[D, GExpr] =
+      Tuple.fromArray(Array.tabulate[Any](arity)(i => GKeys[Any](i))).asInstanceOf
     def size: GExpr[Int] = GCount
+
+  /** Column aggregations usable inside [[GroupBy.agg]], e.g.
+    * `group.key ++ (total = sum(col.amount))`.
+    */
+  def sum[A: {Numeric as num}](ref: ColRef[?, A]): GExpr[A] = GSum(ref.name, num)
+  def min[A: {Ordering as ord}](ref: ColRef[?, A]): GExpr[A] = GMin(ref.name, ord)
+  def max[A: {Ordering as ord}](ref: ColRef[?, A]): GExpr[A] = GMax(ref.name, ord)
+  def mean[A: {Fractional as frac}](ref: ColRef[?, A]): GExpr[A] = GMean(ref.name, frac)
 
   inline def loop[T](arr: IArray[T])(inline f: (T, Int) => Unit): Unit =
     var i = 0
@@ -232,22 +222,31 @@ object DataFrame:
         assert(init == len, s"expected $len elements, got $init")
         SparseArr(untils.result(), values.result()).tap(check)
 
+  /** The lookup key for one group: the bare value for single-column groupings,
+    * the tuple of key values for multi-column groupings.
+    */
+  type GroupKey[A <: AnyNamedTuple] = DropNames[A] match
+    case v *: EmptyTuple => v
+    case _               => DropNames[A]
+
   trait GroupBy[A <: AnyNamedTuple, T]:
     def keys: DataFrame[A]
-    def get(filter: Tuple.Head[DropNames[A]]): Option[DataFrame[T]]
+    def get(filter: GroupKey[A]): Option[DataFrame[T]]
     def columns[Exprs <: Tuple](
         f: DataFrame.Ref[T] ?=> Exprs
     )[Ls <: Tuple: {DataFrame.IsExprLabels[Exprs], SubNames[T]}]: GroupBy[A, FilterNames[Ls, T]]
     def agg[F <: AnyNamedTuple](
-        f: DataFrame.GRef[A, T] ?=> F
+        f: (DataFrame.GRef[A, T], DataFrame.Ref[T]) ?=> F
     )[R <: AnyNamedTuple: {IsGExprRes[F], TagsOf}]: DataFrame[R]
 
   private class GroupByImpl[N <: String, V: ClassTag, T](
       upstream: DataFrame[?],
+      // LinkedHashMap: groups keep first-occurrence order, so aggregation
+      // output is deterministic (a HashMap here visibly scrambled time series)
       mask: Either[
-        mutable.HashMap[V, mutable.BitSet],
-        mutable.HashMap[V, mutable.ArrayBuffer[Range]]
-      ], // TODO: convert to Array. (so same order as keys)
+        mutable.LinkedHashMap[V, mutable.BitSet],
+        mutable.LinkedHashMap[V, mutable.ArrayBuffer[Range]]
+      ],
       keyCol: Int,
       val keys: DataFrame[Single[N, V]],
       private val dCols: IArray[Col[?]]
@@ -272,7 +271,7 @@ object DataFrame:
       GroupByImpl(upstream.columnsRaw(strings), mask, keyCol0, keys, dCols0)
 
     def agg[F <: AnyNamedTuple](
-        f: DataFrame.GRef[Single[N, V], T] ?=> F
+        f: (DataFrame.GRef[Single[N, V], T], DataFrame.Ref[T]) ?=> F
     )[R <: AnyNamedTuple: {IsGExprRes[F], TagsOf as ts}]: DataFrame[R] =
       val dcols = ts.names
         .lazyZip(ts.tags)
@@ -280,13 +279,22 @@ object DataFrame:
         .map: (name, tag, show) =>
           Col(name, isDense = true, tag, show.asInstanceOf)
       val gexprs =
-        f(using GRef[Single[N, V], T]).asInstanceOf[Tuple].toIArray.map(_.asInstanceOf[GExpr[?]])
+        f(using GRef[Single[N, V], T](1), Ref[T]())
+          .asInstanceOf[Tuple]
+          .toIArray
+          .map(_.asInstanceOf[GExpr[?]])
       val dBuf = new Array[AnyRef](dcols.length)
+
+      val foreachIdx: (Int, Int => Unit) => Unit =
+        val keyData = keys.data(0).asInstanceOf[Array[V]]
+        mask match
+          case Left(buckets)  => (g, f) => buckets(keyData(g)).foreach(f)
+          case Right(buckets) => (g, f) => buckets(keyData(g)).foreach(_.foreach(f))
 
       def materializeExpr[T: ClassTag](col: Col[T], gexpr: GExpr[T]): Array[T] =
         gexpr match
-          case GKeys() =>
-            assert(keys.cols(0).tag == reflect.classTag[T])
+          case GKeys(idx) =>
+            assert(idx == 0 && keys.cols(0).tag == reflect.classTag[T])
             keys.data(0).asInstanceOf[Array[T]]
           case GCount =>
             val len = keys.len
@@ -300,9 +308,11 @@ object DataFrame:
               addFreq(i)
               i += 1
             arr
+          case other =>
+            DataFrame.materializeAggCol(other, upstream, keys.len, foreachIdx)
       end materializeExpr
 
-      loop(dCols): (col, i) =>
+      loop(dcols): (col, i) =>
         col.tag match
           case given ClassTag[t1] =>
             val gexpr: GExpr[t1] = gexprs(i).asInstanceOf[GExpr[t1]]
@@ -377,6 +387,63 @@ object DataFrame:
       DataFrame[T](dCols, len, dBuf.result())
   }
 
+  /** Multi-column grouping: keys are row tuples in first-occurrence order,
+    * groups are plain row-index sets over the upstream frame.
+    */
+  private class GroupByNImpl[A <: AnyNamedTuple, T](
+      upstream: DataFrame[?],
+      buckets: mutable.LinkedHashMap[List[Any], mutable.BitSet],
+      val keys: DataFrame[A]
+  ) extends GroupBy[A, T]:
+
+    private val keyArity = keys.cols.length
+    private val groupsInOrder: Array[mutable.BitSet] = buckets.valuesIterator.toArray
+
+    override def columns[Exprs <: Tuple](
+        f: Ref[T] ?=> Exprs
+    )[Ls <: Tuple: {DataFrame.IsExprLabels[Exprs], SubNames[T]}]
+        : GroupBy[A, FilterNames[Ls, T]] =
+      val strings =
+        f(using DataFrame.Ref[T]()).toIArray.map(_.asInstanceOf[DataFrame.ColRef[?, ?]].name)
+      GroupByNImpl(upstream.columnsRaw(strings), buckets, keys)
+
+    def get(filter: GroupKey[A]): Option[DataFrame[T]] =
+      val key = filter match
+        case p: Product if keyArity > 1 => p.productIterator.toList
+        case v                          => List(v)
+      buckets.get(key).map(rows => upstream.selectRows(rows.toArray).asInstanceOf[DataFrame[T]])
+
+    def agg[F <: AnyNamedTuple](
+        f: (DataFrame.GRef[A, T], DataFrame.Ref[T]) ?=> F
+    )[R <: AnyNamedTuple: {IsGExprRes[F], TagsOf as ts}]: DataFrame[R] =
+      val dcols = ts.names
+        .lazyZip(ts.tags)
+        .lazyZip(ts.shows)
+        .map: (name, tag, show) =>
+          Col(name, isDense = true, tag, show.asInstanceOf)
+      val gexprs =
+        f(using GRef[A, T](keyArity), Ref[T]())
+          .asInstanceOf[Tuple]
+          .toIArray
+          .map(_.asInstanceOf[GExpr[?]])
+      val foreachIdx: (Int, Int => Unit) => Unit = (g, f) => groupsInOrder(g).foreach(f)
+      val dBuf = new Array[AnyRef](dcols.length)
+      loop(dcols): (col, i) =>
+        col.tag match
+          case given ClassTag[t1] =>
+            dBuf(i) = gexprs(i).asInstanceOf[GExpr[t1]] match
+              case GKeys(idx) => keys.data(idx)
+              case GCount =>
+                val arr = new Array[Int](keys.len)
+                var g = 0
+                while g < keys.len do
+                  arr(g) = groupsInOrder(g).size
+                  g += 1
+                arr
+              case other => materializeAggCol(other, upstream, keys.len, foreachIdx)
+      DataFrame[R](dcols, keys.len, IArray.unsafeFromArray(dBuf))
+  end GroupByNImpl
+
   @FunctionalInterface
   trait ExprFunc[T]:
     def apply(i: Int): T
@@ -403,12 +470,6 @@ object DataFrame:
         opt(args.map(compile(df, _)))
     }
 
-  type In[G] <: Tuple = G match
-    case (g => _) => g & Tuple
-
-  type Out[G] = G match
-    case (_ => r) => r
-
   def fun[R](f: => R): Expr[Any, R] =
     Splice(_ => _ => f, IArray.empty)
 
@@ -418,29 +479,22 @@ object DataFrame:
       i => f(x1(i))
     Splice(opt, IArray(arg))
 
-  def fun[F, G](f: F)(using
-      tf: TupledFunction[F, G]
-  )(in: Tuple.Map[In[G], [X] =>> Expr[?, X]]): Expr[Any, Out[G]] =
-    val argExprs = in.toIArray.map(_.asInstanceOf[Expr[?, ?]])
-    type Res = Out[G]
-    val opt: (IArray[ExprFunc[?]]) => ExprFunc[Res] = argExprs.length match
-      case 2 =>
-        val f2 = f.asInstanceOf[(Any, Any) => Res]
-        args =>
-          val x1 = args(0)
-          val x2 = args(1)
-          i => f2(x1(i), x2(i))
-      case 3 =>
-        val f3 = f.asInstanceOf[(Any, Any, Any) => Res]
-        args =>
-          val x1 = args(0)
-          val x2 = args(1)
-          val x3 = args(2)
-          i => f3(x1(i), x2(i), x3(i))
-      case _ =>
-        val func = tf.tupled(f).asInstanceOf[Tuple => Res]
-        args => i => func(Tuple.fromIArray(args.map(_(i))))
-    Splice(opt, argExprs)
+  def fun[I1, I2, R](f: (I1, I2) => R)(a1: Expr[?, I1], a2: Expr[?, I2]): Expr[Any, R] =
+    val opt: (IArray[ExprFunc[?]] => ExprFunc[R]) = args =>
+      val x1 = args(0).asInstanceOf[ExprFunc[I1]]
+      val x2 = args(1).asInstanceOf[ExprFunc[I2]]
+      i => f(x1(i), x2(i))
+    Splice(opt, IArray(a1, a2))
+
+  def fun[I1, I2, I3, R](
+      f: (I1, I2, I3) => R
+  )(a1: Expr[?, I1], a2: Expr[?, I2], a3: Expr[?, I3]): Expr[Any, R] =
+    val opt: (IArray[ExprFunc[?]] => ExprFunc[R]) = args =>
+      val x1 = args(0).asInstanceOf[ExprFunc[I1]]
+      val x2 = args(1).asInstanceOf[ExprFunc[I2]]
+      val x3 = args(2).asInstanceOf[ExprFunc[I3]]
+      i => f(x1(i), x2(i), x3(i))
+    Splice(opt, IArray(a1, a2, a3))
 
   type StripExpr[T <: AnyNamedTuple] = InverseMapNT[T, [X] =>> Expr[?, X]]
   type StripGExpr[T <: AnyNamedTuple] = InverseMapNT[T, GExpr]
@@ -487,7 +541,49 @@ object DataFrame:
   sealed trait GExpr[T]
 
   case object GCount extends GExpr[Int]
-  final case class GKeys[T]() extends GExpr[T]
+  /** References key column `idx` of the grouping. */
+  final case class GKeys[T](idx: Int = 0) extends GExpr[T]
+  final case class GSum[A](name: String, num: Numeric[A]) extends GExpr[A]
+  final case class GMin[A](name: String, ord: Ordering[A]) extends GExpr[A]
+  final case class GMax[A](name: String, ord: Ordering[A]) extends GExpr[A]
+  final case class GMean[A](name: String, frac: Fractional[A]) extends GExpr[A]
+
+  /** Materializes a per-group column aggregation: one output cell per group,
+    * folded over that group's row indices (`foreachIdx`).
+    */
+  private def materializeAggCol[V: ClassTag](
+      gexpr: GExpr[V],
+      upstream: DataFrame[?],
+      nGroups: Int,
+      foreachIdx: (Int, Int => Unit) => Unit
+  ): Array[V] =
+    def getter(name: String): ExprFunc[V] = compile(upstream, ColRef[Any, V](name))
+    def fold(name: String)(combine: (V, V) => V, finish: (V, Int) => V): Array[V] =
+      val get = getter(name)
+      val out = new Array[V](nGroups)
+      var g = 0
+      while g < nGroups do
+        var acc: V = null.asInstanceOf[V]
+        var n = 0
+        foreachIdx(
+          g,
+          j =>
+            val v = get(j)
+            acc = if n == 0 then v else combine(acc, v)
+            n += 1
+        )
+        require(n > 0, "aggregation over an empty group")
+        out(g) = finish(acc, n)
+        g += 1
+      out
+    gexpr match
+      case GSum(name, num)    => fold(name)(num.plus, (a, _) => a)
+      case GMin(name, ord)    => fold(name)(ord.min, (a, _) => a)
+      case GMax(name, ord)    => fold(name)(ord.max, (a, _) => a)
+      case GMean(name, frac)  => fold(name)(frac.plus, (a, n) => frac.div(a, frac.fromInt(n)))
+      case GKeys(_) | GCount =>
+        throw IllegalStateException(s"not a column aggregation: $gexpr")
+  end materializeAggCol
 
   sealed trait ColExpr extends Expr[?, ?]:
     def name: String
@@ -543,8 +639,29 @@ object DataFrame:
       ps: ParsersOf[NamedTuple.From[T]],
       ts: TagsOf[NamedTuple.From[T]]
   ): DataFrame[T] =
-    readCSVCore(
-      src,
+    readCSV[T](src, CSVFormat.default)
+
+  def readCSV[T](
+      src: IterableOnce[String],
+      fmt: CSVFormat
+  )(using
+      ps: ParsersOf[NamedTuple.From[T]],
+      ts: TagsOf[NamedTuple.From[T]]
+  ): DataFrame[T] =
+    readCSV[T](CSV.document(src, ts.names.toSeq, fmt))
+
+  /** Decode the typed columns out of a structurally parsed document (see
+    * [[CSV.document]]) — the path for files whose prelude/footer metadata the
+    * caller also wants.
+    */
+  def readCSV[T](
+      doc: CSVDocument
+  )(using
+      ps: ParsersOf[NamedTuple.From[T]],
+      ts: TagsOf[NamedTuple.From[T]]
+  ): DataFrame[T] =
+    decodeDocument(
+      doc,
       Some(ts.names),
       [T] => ps.parsers(_).asInstanceOf[DFCSVParser[T]],
       [T] => ts.shows(_).asInstanceOf[DFShow[T]],
@@ -557,17 +674,40 @@ object DataFrame:
       ps: ParsersOf[NamedTuple.From[T]],
       ts: TagsOf[NamedTuple.From[T]]
   ): DataFrame[T] =
+    readCSV[T](path, CSVFormat.default)
+
+  def readCSV[T](
+      path: String,
+      fmt: CSVFormat
+  )(using
+      ps: ParsersOf[NamedTuple.From[T]],
+      ts: TagsOf[NamedTuple.From[T]]
+  ): DataFrame[T] =
     import scala.jdk.CollectionConverters.given
     import java.nio.file.{Paths, Files}
     val s = Files.lines(Paths.get(path))
-    try readCSV[T](s.iterator().asScala)
+    try readCSV[T](s.iterator().asScala, fmt)
     finally s.close()
 
   def readAnyCSV(
       src: IterableOnce[String]
   ): DataFrame[Any] =
-    readCSVCore(
-      src,
+    readAnyCSV(src, CSVFormat.default)
+
+  def readAnyCSV(
+      src: IterableOnce[String],
+      fmt: CSVFormat
+  ): DataFrame[Any] =
+    val all = CSV.parseAll(src, fmt)
+    if all.isEmpty then return DataFrame(IArray.empty, 0, IArray.empty)
+    readAnyCSV(CSV.documentAt(all, 0, fmt))
+
+  /** All columns as strings from a structurally parsed document — the
+    * exploration path for files whose schema is not yet known.
+    */
+  def readAnyCSV(doc: CSVDocument): DataFrame[Any] =
+    decodeDocument(
+      doc,
       None,
       [T] => _ => summon[DFCSVParser[String]].asInstanceOf[DFCSVParser[T]],
       [T] => _ => summon[DFShow[String]].asInstanceOf[DFShow[T]],
@@ -583,8 +723,8 @@ object DataFrame:
     try readAnyCSV(s.iterator().asScala)
     finally s.close()
 
-  private def readCSVCore[T](
-      src: IterableOnce[String],
+  private def decodeDocument[T](
+      doc: CSVDocument,
       ns: Option[IArray[String]],
       ps: [T] => Int => DFCSVParser[T],
       show: [T] => Int => DFShow[T],
@@ -592,14 +732,10 @@ object DataFrame:
   ): DataFrame[T] =
     import scala.collection.mutable
 
-    val it = src.iterator
-    if !it.hasNext then return DataFrame(IArray.empty, 0, IArray.empty)
-
-    // Parse header with quote awareness
-    val header = parseCSVLine(it.next())
+    val header = doc.header
     val colIdxs: IArray[Int] = ns match
       case Some(names) =>
-        val idxLookup = header.zipWithIndex.toMap
+        val idxLookup = header.map(_.trim).zipWithIndex.toMap
         assert(
           names.forall(idxLookup.contains),
           s"missing columns in CSV: ${names.filterNot(idxLookup.contains)}"
@@ -607,7 +743,7 @@ object DataFrame:
         names.map(idxLookup(_))
       case None =>
         IArray.from(header.indices)
-    val colNames = colIdxs.map(header)
+    val colNames = colIdxs.map(i => header(i).trim)
 
     var len = 0
     val dBufs = IArray.from(
@@ -618,13 +754,11 @@ object DataFrame:
       )
     )
 
-    while it.hasNext do
-      val s = it.next()
+    for row <- doc.rows do
       len += 1
-      val row = parseCSVLine(s)
       require(
         row.length == header.length,
-        s"Row has ${row.length} cells, expected ${header.length}"
+        s"Row has ${row.length} cells, expected ${header.length}: ${row.mkString("|")}"
       )
       val selectedCells = colIdxs.map(row(_))
       loop(selectedCells) { (cell, i) =>
@@ -643,49 +777,7 @@ object DataFrame:
     )
     val data = dBufs.map[AnyRef](_.result())
     DataFrame(cBuf.result(), len, data)
-  end readCSVCore
-
-  /** Parse a CSV line respecting quoted cells that may contain commas
-    */
-  private def parseCSVLine(line: String): IArray[String] =
-    import scala.collection.mutable
-    val cells = IArray.newBuilder[String]
-    var i = 0
-    val len = line.length
-    var currentCell = StringBuilder()
-    var insideQuotes = false
-
-    while i < len do
-      val c = line(i)
-
-      if c == '"' then
-        // Check if this is an escaped quote (double quote inside a quoted section)
-        if insideQuotes && i + 1 < len && line(i + 1) == '"' then
-          currentCell += '"'
-          i += 2 // Skip both quote chars
-        else
-          // Toggle quote mode
-          insideQuotes = !insideQuotes
-          i += 1
-        end if
-      else if c == ',' && !insideQuotes then
-        // End of cell
-        cells += currentCell.result()
-        currentCell = StringBuilder()
-        i += 1
-      else
-        // Regular character
-        currentCell += c
-        i += 1
-      end if
-    end while
-
-    // Add the last cell
-    cells += currentCell.result()
-
-    // Convert to IArray
-    cells.result()
-  end parseCSVLine
+  end decodeDocument
 end DataFrame
 
 class DataFrame[T](
@@ -835,31 +927,200 @@ class DataFrame[T](
     end indices
 
     // Remap all columns based on sorted indices
+    selectRows(indices)
+  end sort
+
+  /** Rows whose values satisfy the predicate, e.g.
+    * `df.filter(fun((d: LocalDate) => range.contains(d))(col.date))`.
+    */
+  def filter(f: DataFrame.Ref[T] ?=> DataFrame.Expr[?, Boolean]): DataFrame[T] =
+    val pred = DataFrame.compile(this, f(using DataFrame.Ref[T]()))
+    val idxs = ArrayBuilder.ofInt()
+    var i = 0
+    while i < len do
+      if pred(i) then idxs += i
+      i += 1
+    selectRows(idxs.result())
+
+  /** A new frame of the given row indices, in order; all columns densify. */
+  private def selectRows(indices: Array[Int]): DataFrame[T] =
+    val n = indices.length
     val dBuf = IArray.newBuilder[AnyRef]
     DataFrame.loop(cols) { (col, i) =>
       col.tag match
         case given ClassTag[c] =>
           if col.isDense then
             val oldArr = data(i).asInstanceOf[Array[c]]
-            val newArr = Array.ofDim[c](len)
+            val newArr = Array.ofDim[c](n)
             var j = 0
-            while j < len do
+            while j < n do
               newArr(j) = oldArr(indices(j))
               j += 1
             dBuf += newArr
           else
             // todo: keep sparse?
             val sparse = data(i).asInstanceOf[SparseArr[c]]
-            val newArr = Array.ofDim[c](len)
+            val newArr = Array.ofDim[c](n)
             var j = 0
-            while j < len do
+            while j < n do
               newArr(j) = sparse(indices(j))
               j += 1
             dBuf += newArr
     }
+    DataFrame(cols.map(_.copy(isDense = true)), n, dBuf.result())
 
-    DataFrame(cols.map(_.copy(isDense = true)), len, dBuf.result())
-  end sort
+  /** Rows deduplicated on a key column, keeping first occurrences in order. */
+  def distinctOn[F <: DataFrame.ColExpr](
+      f: DataFrame.Ref[T] ?=> F
+  )[Col <: String: {DataFrame.ColName[F], SubName[T]}]: DataFrame[T] =
+    distinctRaw(IArray(f(using DataFrame.Ref[T]()).name))
+
+  /** Rows deduplicated on a two-column key, keeping first occurrences in order. */
+  def distinctOn[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]}
+  ]: DataFrame[T] =
+    val ref = DataFrame.Ref[T]()
+    distinctRaw(IArray(f1(using ref).name, f2(using ref).name))
+
+  /** Rows deduplicated on a three-column key, keeping first occurrences in order. */
+  def distinctOn[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr, F3 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2,
+      f3: DataFrame.Ref[T] ?=> F3
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]},
+      L3 <: String: {DataFrame.ColName[F3], SubName[T]}
+  ]: DataFrame[T] =
+    val ref = DataFrame.Ref[T]()
+    distinctRaw(IArray(f1(using ref).name, f2(using ref).name, f3(using ref).name))
+
+  /** Rows deduplicated on all columns, keeping first occurrences in order. */
+  def distinct: DataFrame[T] = distinctRaw(columnNames)
+
+  private def distinctRaw(names: IArray[String]): DataFrame[T] =
+    val getters = names.map(n => DataFrame.compile[Any](this, DataFrame.ColRef(n)))
+    val seen = mutable.HashSet.empty[List[Any]]
+    val idxs = ArrayBuilder.ofInt()
+    var i = 0
+    while i < len do
+      if seen.add(List.tabulate(getters.length)(j => getters(j)(i))) then idxs += i
+      i += 1
+    selectRows(idxs.result())
+
+  /** The same frame with one column renamed, zero-copy, e.g.
+    * `df.rename(col.`Booking Date`, "date")`.
+    */
+  def rename[F <: DataFrame.ColExpr, N2 <: String & Singleton](
+      f: DataFrame.Ref[T] ?=> F,
+      to: N2
+  )[N1 <: String: {DataFrame.ColName[F], SubName[T]}]: DataFrame[RenameCol[T, N1, N2]] =
+    val from = f(using DataFrame.Ref[T]()).name
+    require(
+      from == to || !cols.exists(_.name == to),
+      s"column already exists: $to"
+    )
+    val i = cols.indexWhere(_.name == from)
+    val cBuf = IArray.newBuilder[Col[?]]
+    DataFrame.loop(cols): (c, j) =>
+      cBuf += (if j == i then c.copy(name = to) else c)
+    DataFrame(cBuf.result(), len, data)
+
+  /** Inner join on a shared key column, e.g. `df.join(other, col.id)`: rows
+    * pair up where key values match; the right side must be unique on the
+    * key. The right frame's columns (minus the key) are appended to the left
+    * schema — their names must not clash with the left's.
+    */
+  def join[U, F <: DataFrame.ColExpr](
+      other: DataFrame[U],
+      on: DataFrame.Ref[T] ?=> F
+  )[K <: String: {DataFrame.ColName[F], SubName[T], SubName[U]}](using
+      Tuple.Disjoint[
+        Names[NamedTuple.From[T]],
+        DropName[Names[NamedTuple.From[U]], K]
+      ] =:= true
+  ): DataFrame[JoinResult[T, U, K]] =
+    joinRaw(other, on(using DataFrame.Ref[T]()).name, defaults = None)
+
+  /** Left join: like [[join]] but unmatched left rows are kept, with the
+    * appended right columns filled from `defaults` — a named tuple of exactly
+    * the right frame's non-key columns, e.g.
+    * `df.leftJoinDefault(cats, col.id)((category = Unknown))`.
+    */
+  def leftJoinDefault[U, F <: DataFrame.ColExpr, D <: AnyNamedTuple](
+      other: DataFrame[U],
+      on: DataFrame.Ref[T] ?=> F,
+      defaults: D
+  )[K <: String: {DataFrame.ColName[F], SubName[T], SubName[U]}](using
+    D <:< JoinCols[U, K],
+    Tuple.Disjoint[
+      Names[NamedTuple.From[T]],
+      DropName[Names[NamedTuple.From[U]], K]
+    ] =:= true
+  ): DataFrame[JoinResult[T, U, K]] =
+    val ds = defaults.asInstanceOf[Tuple].toIArray
+    joinRaw(other, on(using DataFrame.Ref[T]()).name, defaults = Some(ds))
+
+  private def joinRaw[R](
+      other: DataFrame[?],
+      keyName: String,
+      defaults: Option[IArray[AnyRef]]
+  ): DataFrame[R] =
+    val rightKey = DataFrame.compile[Any](other, DataFrame.ColRef(keyName))
+    val rightIdx = mutable.HashMap.empty[Any, Int]
+    var j = 0
+    while j < other.len do
+      val k = rightKey(j)
+      require(
+        rightIdx.put(k, j).isEmpty,
+        s"join right side is not unique on '$keyName': $k"
+      )
+      j += 1
+    val leftKey = DataFrame.compile[Any](this, DataFrame.ColRef(keyName))
+    val leftIdxs = ArrayBuilder.ofInt()
+    val rightIdxs = ArrayBuilder.ofInt()
+    var i = 0
+    while i < len do
+      rightIdx.get(leftKey(i)) match
+        case Some(r) =>
+          leftIdxs += i
+          rightIdxs += r
+        case None =>
+          if defaults.isDefined then
+            leftIdxs += i
+            rightIdxs += -1
+      i += 1
+    val left = selectRows(leftIdxs.result())
+    val rIdx = rightIdxs.result()
+    val n = rIdx.length
+    val cBuf = IArray.newBuilder[Col[?]] ++= left.cols
+    val dBuf = IArray.newBuilder[AnyRef] ++= left.data
+    var ci = 0
+    var di = 0 // index into defaults, aligned with the non-key right columns
+    while ci < other.cols.length do
+      val c = other.cols(ci)
+      if c.name != keyName then
+        c.tag match
+          case given ClassTag[c2] =>
+            val get = DataFrame.compile(other, DataFrame.ColRef[Any, c2](c.name))
+            val default: c2 = defaults match
+              case Some(ds) => ds(di).asInstanceOf[c2]
+              case None     => null.asInstanceOf[c2]
+            val arr = new Array[c2](n)
+            var r = 0
+            while r < n do
+              arr(r) = if rIdx(r) >= 0 then get(rIdx(r)) else default
+              r += 1
+            cBuf += c.copy(isDense = true)
+            dBuf += arr
+        di += 1
+      ci += 1
+    DataFrame(cBuf.result(), n, dBuf.result())
+  end joinRaw
 
   def groupBy[F <: DataFrame.ColExpr](
       f: DataFrame.Ref[T] ?=> F
@@ -874,7 +1135,7 @@ class DataFrame[T](
     val col = cols(dataIdx)
 
     def packCollsSparse[N <: String, K: ClassTag](
-        buckets: mutable.HashMap[K, mutable.ArrayBuffer[Range]]
+        buckets: mutable.LinkedHashMap[K, mutable.ArrayBuffer[Range]]
     ): DataFrame.GroupBy[Single[N, K], T] =
       val dCols =
         val cBuf = IArray.newBuilder[DataFrame.Col[?]]
@@ -882,7 +1143,7 @@ class DataFrame[T](
           cBuf += (if i == dataIdx then col.copy(isDense = false) else col)
         }
         cBuf.result()
-      val keysData = buckets.keySet.toArray
+      val keysData = buckets.keysIterator.toArray
       val keys =
         DataFrame[Single[N, K]](
           IArray(col.copy(isDense = true)),
@@ -893,7 +1154,7 @@ class DataFrame[T](
     end packCollsSparse
 
     def packColls[N <: String, K: ClassTag](
-        buckets: mutable.HashMap[K, mutable.BitSet]
+        buckets: mutable.LinkedHashMap[K, mutable.BitSet]
     ): DataFrame.GroupBy[Single[N, K], T] =
       val dcols =
         val cBuf = IArray.newBuilder[DataFrame.Col[?]]
@@ -903,7 +1164,7 @@ class DataFrame[T](
                    else col.copy(isDense = true))
         }
         cBuf.result()
-      val keysData = buckets.keySet.toArray
+      val keysData = buckets.keysIterator.toArray
       val keys =
         DataFrame[Single[N, K]](
           IArray(col.copy(isDense = true)),
@@ -921,14 +1182,14 @@ class DataFrame[T](
         val res: DataFrame.GroupBy[Single[Name, t0], T] =
           if col.isDense then
             val arr = data(dataIdx).asInstanceOf[IArray[t0]]
-            val buckets = mutable.HashMap.empty[t0, mutable.BitSet]
+            val buckets = mutable.LinkedHashMap.empty[t0, mutable.BitSet]
             DataFrame.loop(arr)((elem, i) =>
               buckets.getOrElseUpdate(elem, mutable.BitSet.empty).add(i)
             )
             packColls[Name, t0](buckets)
           else
             val sparse = data(dataIdx).asInstanceOf[SparseArr[t0]]
-            val buckets = mutable.HashMap.empty[t0, mutable.ArrayBuffer[Range]]
+            val buckets = mutable.LinkedHashMap.empty[t0, mutable.ArrayBuffer[Range]]
             DataFrame.loopRanges(sparse): (cell, from, limit) =>
               buckets.getOrElseUpdate(cell, mutable.ArrayBuffer.empty).addOne(from until limit)
             packCollsSparse[Name, t0](buckets)
@@ -936,6 +1197,94 @@ class DataFrame[T](
         res.asInstanceOf[Target]
     end match
   end groupBy
+
+  /** Group by two columns at once, e.g. `df.groupBy(col.month, col.category)`.
+    * Groups keep first-occurrence order; `keys` is a frame of the distinct key
+    * combinations.
+    */
+  def groupBy[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]}
+  ]: DataFrame.GroupBy[FilterNames[(L1, L2), T], T] =
+    val ref = DataFrame.Ref[T]()
+    groupByRaw(IArray(f1(using ref).name, f2(using ref).name))
+
+  /** Group by three columns at once. */
+  def groupBy[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr, F3 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2,
+      f3: DataFrame.Ref[T] ?=> F3
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]},
+      L3 <: String: {DataFrame.ColName[F3], SubName[T]}
+  ]: DataFrame.GroupBy[FilterNames[(L1, L2, L3), T], T] =
+    val ref = DataFrame.Ref[T]()
+    groupByRaw(IArray(f1(using ref).name, f2(using ref).name, f3(using ref).name))
+
+  private def groupByRaw[K <: AnyNamedTuple](names: IArray[String]): DataFrame.GroupBy[K, T] =
+    import scala.collection.mutable
+    val getters = names.map(n => DataFrame.compile[Any](this, DataFrame.ColRef(n)))
+    val buckets = mutable.LinkedHashMap.empty[List[Any], mutable.BitSet]
+    var i = 0
+    while i < len do
+      val key = List.tabulate(getters.length)(j => getters(j)(i))
+      buckets.getOrElseUpdate(key, mutable.BitSet.empty).add(i)
+      i += 1
+    val nGroups = buckets.size
+    val keyRows = buckets.keysIterator.toArray
+    val kCols = IArray.newBuilder[Col[?]]
+    val kBuf = IArray.newBuilder[AnyRef]
+    DataFrame.loop(names) { (name, j) =>
+      val col = cols(cols.indexWhere(_.name == name))
+      kCols += col.copy(isDense = true)
+      col.tag match
+        case given ClassTag[k] =>
+          val arr = Array.ofDim[k](nGroups)
+          var g = 0
+          while g < nGroups do
+            arr(g) = keyRows(g)(j).asInstanceOf[k]
+            g += 1
+          kBuf += arr
+    }
+    val keysDf = DataFrame[K](kCols.result(), nGroups, kBuf.result())
+    DataFrame.GroupByNImpl(outerDf, buckets, keysDf)
+  end groupByRaw
+
+  /** Column names in order — the read seam for external table renderers. */
+  def columnNames: IArray[String] = cols.map(_.name)
+
+  /** Runtime class names of the column element types, aligned with
+    * [[columnNames]].
+    */
+  def columnTypeNames: IArray[String] = cols.map(_.tag.runtimeClass.getSimpleName)
+
+  /** Rendered cell strings for rows `[from, until)` (clamped to bounds), one
+    * array per row in column order — powers [[DataFrame.showDF]] and lets
+    * external renderers page through a frame without touching its storage.
+    */
+  def rowStrings(from: Int, until: Int): IndexedSeq[IArray[String]] =
+    (math.max(from, 0) until math.min(until, len)).map { i =>
+      cols
+        .zip(data)
+        .map: (col, cdata) =>
+          col.tag match
+            case given ClassTag[t10] =>
+              given DFShow[t10] = col.dfShow
+              if col.isDense then
+                val arr = cdata.asInstanceOf[Array[t10]]
+                arr(i)
+                  .ensuring(_ != null, s"de null at $i, ${col.name}, show: ${col.dfShow}")
+                  .show
+              else
+                val sparse = cdata.asInstanceOf[SparseArr[t10]]
+                sparse(i)
+                  .ensuring(_ != null, s"sp null at $i, ${col.name}")
+                  .show
+    }
 
   def debugColumns: Seq[String] =
     cols.zipWithIndex
