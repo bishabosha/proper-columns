@@ -45,7 +45,7 @@ object customers {
     println(byLast.get("hampton").get.show())
 
     val byAge = merged.groupBy(col.age)
-    println(byAge.keys.sort(col.age, descending = true).show())
+    println(byAge.keys.sortDesc(col.age).show())
     println(byAge.get(31).get.show())
 
     val reversedColumns = merged.columns((col.age, col.lastname, col.firstname, col.id))

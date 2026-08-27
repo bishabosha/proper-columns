@@ -15,5 +15,5 @@ import ntdataframe.DataFrame.Expr
     .agg(
       group.key ++ (freq = group.size)
     )
-    .sort(col.freq, descending = true)
+    .sortDesc(col.freq)
   println(stats.show(Int.MaxValue))
