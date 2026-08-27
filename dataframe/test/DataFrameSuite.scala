@@ -3,7 +3,7 @@ package ntdataframe
 import scala.util.Using
 
 import java.nio.file.{Files, Paths}
-import ntdataframe.DataFrame.{col, SparseArr}
+import ntdataframe.DataFrame.{col, lit, SparseArr}
 
 class DataFrameSuite extends munit.FunSuite:
   def readTestFile(path: String) =
@@ -123,11 +123,11 @@ class DataFrameSuite extends munit.FunSuite:
     val df1: DataFrame[Schema] = DataFrame.readCSV[Schema](exampleCSVa1.linesIterator)
     val df2: DataFrame[Schema] = DataFrame.readCSV[Schema](exampleCSVa2.linesIterator)
 
-    val teamA1 = df1.withValue((team = "M"))
-    val teamA2 = df2.withValue((team = "N"))
+    val teamA1 = df1.withColumns((team = lit("M")))
+    val teamA2 = df2.withColumns((team = lit("N")))
 
     val teamA: DataFrame[(id: String, firstname: String, lastname: String, team: String)] =
-      teamA1.merge(teamA2)
+      teamA1.concat(teamA2)
     val expectedShow =
       """shape: (2, 4)
         |┌─────┬───────────┬──────────┬──────┐
@@ -149,23 +149,23 @@ class DataFrameSuite extends munit.FunSuite:
 
     type SchemaTeam = (id: String, firstname: String, lastname: String, team: String)
 
-    val teamA1: DataFrame[SchemaTeam] = dfa1.withValue((team = "A"))
-    val teamA2: DataFrame[SchemaTeam] = dfa2.withValue((team = "A"))
-    val teamB1: DataFrame[SchemaTeam] = dfb1.withValue((team = "B"))
-    val teamB2: DataFrame[SchemaTeam] = dfb2.withValue((team = "B"))
-    val teamC1: DataFrame[SchemaTeam] = dfc1.withValue((team = "C"))
-    val teamC2: DataFrame[SchemaTeam] = dfc2.withValue((team = "C"))
+    val teamA1: DataFrame[SchemaTeam] = dfa1.withColumns((team = lit("A")))
+    val teamA2: DataFrame[SchemaTeam] = dfa2.withColumns((team = lit("A")))
+    val teamB1: DataFrame[SchemaTeam] = dfb1.withColumns((team = lit("B")))
+    val teamB2: DataFrame[SchemaTeam] = dfb2.withColumns((team = lit("B")))
+    val teamC1: DataFrame[SchemaTeam] = dfc1.withColumns((team = lit("C")))
+    val teamC2: DataFrame[SchemaTeam] = dfc2.withColumns((team = lit("C")))
 
     type SchemaTeamSplit =
       (id: String, firstname: String, lastname: String, team: String, partition: String)
 
     val outOfOrderX: DataFrame[SchemaTeamSplit] =
-      teamA1.merge(teamB1).merge(teamC1).withValue((partition = "X"))
+      teamA1.concat(teamB1).concat(teamC1).withColumns((partition = lit("X")))
     val outOfOrderY: DataFrame[SchemaTeamSplit] =
-      teamA2.merge(teamB2).merge(teamC2).withValue((partition = "Y"))
+      teamA2.concat(teamB2).concat(teamC2).withColumns((partition = lit("Y")))
 
     val outOfOrder: DataFrame[SchemaTeamSplit] =
-      outOfOrderX.merge(outOfOrderY)
+      outOfOrderX.concat(outOfOrderY)
 
     val expectedShow =
       """shape: (7, 5)
@@ -189,22 +189,22 @@ class DataFrameSuite extends munit.FunSuite:
 
     assert(
       teamA.show() == teamA1
-        .withValue((partition = "X"))
-        .merge(teamA2.withValue((partition = "Y")))
+        .withColumns((partition = lit("X")))
+        .concat(teamA2.withColumns((partition = lit("Y"))))
         .show(),
       teamA.show()
     )
     assert(
       teamB.show() == teamB1
-        .withValue((partition = "X"))
-        .merge(teamB2.withValue((partition = "Y")))
+        .withColumns((partition = lit("X")))
+        .concat(teamB2.withColumns((partition = lit("Y"))))
         .show(),
       teamB.show()
     )
     assert(
       teamC.show() == teamC1
-        .withValue((partition = "X"))
-        .merge(teamC2.withValue((partition = "Y")))
+        .withColumns((partition = lit("X")))
+        .concat(teamC2.withColumns((partition = lit("Y"))))
         .show(),
       teamC.show()
     )
@@ -220,23 +220,23 @@ class DataFrameSuite extends munit.FunSuite:
 
     type SchemaTeam = (id: String, firstname: String, lastname: String, team: String)
 
-    val teamA1: DataFrame[SchemaTeam] = dfa1.withComputed((team = DataFrame.fun("A")))
-    val teamA2: DataFrame[SchemaTeam] = dfa2.withComputed((team = DataFrame.fun("A")))
-    val teamB1: DataFrame[SchemaTeam] = dfb1.withComputed((team = DataFrame.fun("B")))
-    val teamB2: DataFrame[SchemaTeam] = dfb2.withComputed((team = DataFrame.fun("B")))
-    val teamC1: DataFrame[SchemaTeam] = dfc1.withComputed((team = DataFrame.fun("C")))
-    val teamC2: DataFrame[SchemaTeam] = dfc2.withComputed((team = DataFrame.fun("C")))
+    val teamA1: DataFrame[SchemaTeam] = dfa1.withColumns((team = DataFrame.fun("A")))
+    val teamA2: DataFrame[SchemaTeam] = dfa2.withColumns((team = DataFrame.fun("A")))
+    val teamB1: DataFrame[SchemaTeam] = dfb1.withColumns((team = DataFrame.fun("B")))
+    val teamB2: DataFrame[SchemaTeam] = dfb2.withColumns((team = DataFrame.fun("B")))
+    val teamC1: DataFrame[SchemaTeam] = dfc1.withColumns((team = DataFrame.fun("C")))
+    val teamC2: DataFrame[SchemaTeam] = dfc2.withColumns((team = DataFrame.fun("C")))
 
     type SchemaTeamSplit =
       (id: String, firstname: String, lastname: String, team: String, partition: String)
 
     val outOfOrderX: DataFrame[SchemaTeamSplit] =
-      teamA1.merge(teamB1).merge(teamC1).withValue((partition = "X"))
+      teamA1.concat(teamB1).concat(teamC1).withColumns((partition = lit("X")))
     val outOfOrderY: DataFrame[SchemaTeamSplit] =
-      teamA2.merge(teamB2).merge(teamC2).withValue((partition = "Y"))
+      teamA2.concat(teamB2).concat(teamC2).withColumns((partition = lit("Y")))
 
     val outOfOrder: DataFrame[SchemaTeamSplit] =
-      outOfOrderX.merge(outOfOrderY)
+      outOfOrderX.concat(outOfOrderY)
 
     val expectedShow =
       """shape: (7, 5)
@@ -260,22 +260,22 @@ class DataFrameSuite extends munit.FunSuite:
 
     assert(
       teamA.show() == teamA1
-        .withValue((partition = "X"))
-        .merge(teamA2.withValue((partition = "Y")))
+        .withColumns((partition = lit("X")))
+        .concat(teamA2.withColumns((partition = lit("Y"))))
         .show(),
       teamA.show()
     )
     assert(
       teamB.show() == teamB1
-        .withValue((partition = "X"))
-        .merge(teamB2.withValue((partition = "Y")))
+        .withColumns((partition = lit("X")))
+        .concat(teamB2.withColumns((partition = lit("Y"))))
         .show(),
       teamB.show()
     )
     assert(
       teamC.show() == teamC1
-        .withValue((partition = "X"))
-        .merge(teamC2.withValue((partition = "Y")))
+        .withColumns((partition = lit("X")))
+        .concat(teamC2.withColumns((partition = lit("Y"))))
         .show(),
       teamC.show()
     )

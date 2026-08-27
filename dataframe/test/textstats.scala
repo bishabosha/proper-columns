@@ -8,7 +8,7 @@ import ntdataframe.DataFrame.Expr
   val text = "The quick brown fox jumps over the lazy dog"
   val stats = DataFrame
     .column((words = text.split("\\s+")))
-    .withComputed(
+    .withColumns(
       (lowerCase = fun(toLower)(col.words))
     )
     .groupBy(col.lowerCase)

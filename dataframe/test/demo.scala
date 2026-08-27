@@ -3,7 +3,7 @@ package ntdataframe
 import java.time.LocalDate
 
 object customers {
-  import DataFrame.col
+  import DataFrame.{col, lit}
 
   type Customer = (
       id: String,
@@ -25,19 +25,19 @@ object customers {
     println(bucketed.keys.show())
     println(bucketed.get("jamie").get.show())
 
-    val withDate = df.withComputed:
+    val withDate = df.withColumns:
       (age_plus_10 = DataFrame.fun((age: Int) => age + 10)(col.age))
 
     println(withDate.show())
 
-    val withToday = df.withValue((today = LocalDate.now()))
+    val withToday = df.withColumns((today = lit(LocalDate.now())))
 
     println(withToday.show())
 
     val df1: DataFrame[Customer] =
       DataFrame.readCSV[Customer]("test/resources/customers-200.csv")
 
-    val merged = df.merge(df1)
+    val merged = df.concat(df1)
     println(merged.show())
 
     val byLast = merged.groupBy(col.lastname).columns((col.id, col.age))
