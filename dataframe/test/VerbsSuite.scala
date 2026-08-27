@@ -8,7 +8,6 @@ import ntdataframe.DataFrame.{col, fun, sum, max, count, cumSum, scan, row, ===,
   * toVector / writeCSV round-trip — the 0.1.13 ceremony-reduction batch.
   */
 class VerbsSuite extends munit.FunSuite:
-  import TupleUtils.{given scala.deriving.Mirror}
 
   case class Tx(kind: String, date: LocalDate, name: String, amount: BigDecimal)
 

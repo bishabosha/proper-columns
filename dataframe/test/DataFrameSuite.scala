@@ -71,7 +71,6 @@ class DataFrameSuite extends munit.FunSuite:
     assert(df.show() == expectedShow, df.show())
 
   test("materialize basic csv"):
-    import TupleUtils.{given scala.deriving.Mirror}
     type Schema = (id: String, firstname: String, lastname: String, age: Int)
     val df: DataFrame[Schema] = DataFrame.readCSV[Schema](exampleCSV1.linesIterator)
     val all = Seq.from(df.materialiseRows)
