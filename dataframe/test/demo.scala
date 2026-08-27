@@ -21,7 +21,7 @@ object customers {
     println(df.show())
     println(na.show())
     val bucketed: DataFrame.GroupBy[(firstname: String), (age: Int)] =
-      na.groupBy(col.firstname).columns(col.age.*)
+      na.groupBy(col.firstname).columns(Tuple1(col.age))
     println(bucketed.keys.show())
     println(bucketed.get("jamie").get.show())
 
