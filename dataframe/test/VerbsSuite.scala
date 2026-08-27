@@ -188,6 +188,12 @@ class VerbsSuite extends munit.FunSuite:
 
   test("values extracts one expression's column"):
     assertEquals(frame.values(col.name), txs.map(_.name).toVector)
+    // bare dense col refs wrap the backing array (primitive columns included)
+    val nth = frame.withScan((nth = DataFrame.occurrence(col.kind)))
+    assertEquals(nth.values(col.nth), Vector(1, 1, 2, 3, 2))
+    // withValue columns are RLE-sparse — values inflates them
+    val tagged = frame.withValue((source = "test"))
+    assertEquals(tagged.values(col.source), Vector.fill(txs.length)("test"))
     assertEquals(
       frame.values((col.kind, col.name).map2((k, n) => s"$k/$n")).take(2),
       Vector("A/coffee", "B/rent")

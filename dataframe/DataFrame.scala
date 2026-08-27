@@ -1315,10 +1315,31 @@ class DataFrame[T](
   /** One expression's values, no row materialisation:
     * `df.values(col.kind)`, `df.values(row.map(render))`. (Not a `toVector`
     * overload — overload resolution would break `col` given-injection.)
+    *
+    * A bare column ref is O(1) on a dense column — the backing array wrapped
+    * as an immutable `ArraySeq` view — and a single inflating pass on a
+    * sparse one; other expressions evaluate per row.
     */
-  def values[A](expr: DataFrame.Ref[T] ?=> DataFrame.Expr[?, A]): Vector[A] =
-    val getter = DataFrame.compile(this, expr(using DataFrame.Ref[T]()))
-    Vector.tabulate(len)(getter(_))
+  def values[A](expr: DataFrame.Ref[T] ?=> DataFrame.Expr[?, A]): IndexedSeq[A] =
+    expr(using DataFrame.Ref[T]()) match
+      case DataFrame.ColRef(name) =>
+        val idx = cols.indexWhere(_.name == name)
+        val col = cols(idx).asInstanceOf[Col[A]]
+        col.tag match
+          case given ClassTag[A] =>
+            if col.isDense then
+              val arr = data(idx).asInstanceOf[Array[A]]
+              if arr.length == len then scala.collection.immutable.ArraySeq.unsafeWrapArray(arr)
+              else scala.collection.immutable.ArraySeq.unsafeWrapArray(arr.take(len))
+            else
+              val sparse = data(idx).asInstanceOf[SparseArr[A]]
+              val arr = new Array[A](len)
+              DataFrame.loop(sparse)((v, i) => arr(i) = v)
+              scala.collection.immutable.ArraySeq.unsafeWrapArray(arr)
+        end match
+      case e =>
+        val getter = DataFrame.compile(this, e)
+        Vector.tabulate(len)(getter(_))
 
   /** Iterate the rows: `for b <- balances do report(b)`. */
   def foreach(f: T => Unit)(using Mirror.ProductOf[T]): Unit = materialiseRows.foreach(f)
