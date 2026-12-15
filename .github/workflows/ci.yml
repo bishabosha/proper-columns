@@ -16,4 +16,4 @@ jobs:
           distribution: temurin
           java-version: 17
       - name: Test and compile all platforms
-        run: ./mill --no-server columns.jvm.test + columns.js.compile + columns-laminar.compile
+        run: ./mill --no-server columns.jvm.test + columns.native.test + columns.js.compile + columns-laminar.compile

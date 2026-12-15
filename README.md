@@ -1,8 +1,8 @@
 # Proper Columns
 
-Proper Columns is a columnar dataframe library for Scala 3 on the JVM and Scala.js.
-Each row has a Scala type, either a named tuple or a case class. The compiler checks
-column names and types at each step of a query.
+Proper Columns is a columnar dataframe library for Scala 3 on the JVM, Scala.js,
+and Scala Native. Each row has a Scala type, either a named tuple or a case class.
+The compiler checks column names and types at each step of a query.
 
 ## Try it
 
@@ -59,8 +59,8 @@ type Sale = (item: String, units: Int, price: Int)
 val sales = DataFrame.readCSV[Sale]("sales.csv")
 ```
 
-The JVM accepts a file path. Both platforms accept an iterator of lines, such as
-`DataFrame.readCSV[Sale](text.linesIterator)`.
+The JVM and Scala Native accept a file path. On any platform you can pass an
+iterator of lines with `DataFrame.readCSV[Sale](text.linesIterator)`.
 
 ## Use the result
 
@@ -75,14 +75,19 @@ The test suites include examples of [joins](columns/test/src/proper/columns/OpsS
 
 ## Build from source
 
-The repository includes a Mill wrapper and uses Scala 3.8.4.
+The repository includes a Mill wrapper and uses Scala 3.8.4. Running the Native
+tests also requires [Clang](https://scala-native.org/en/stable/user/setup.html).
 
 ```sh
 ./mill columns.jvm.test
+./mill columns.native.test
 ./mill __.compile
 ./mill __.publishLocal
 ```
 
-The core artifact is `io.github.bishabosha::proper-columns` for the JVM and Scala.js.
+The core artifact is `io.github.bishabosha::proper-columns`. The JVM, Scala.js,
+and Scala Native 0.5 builds share the sources in [columns/src](columns/src).
+The Native artifact ID is `proper-columns_native0.5_3`.
+
 The Scala.js module `proper-columns-laminar` renders dataframes as HTML tables with
 [Laminar](columns-laminar/src/proper/columns/laminar/LaminarDataFrame.scala).

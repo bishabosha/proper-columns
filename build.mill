@@ -4,12 +4,15 @@ import mill.*
 import mill.javalib.publish.{Developer, License, PomSettings, VersionControl}
 import mill.scalalib.*
 import mill.scalajslib.*
+import mill.scalanativelib.ScalaNativeModule
 
 object Versions:
-  val scala   = "3.8.4"
-  val scalaJs = "1.22.0"
-  val munit   = "1.3.5"
-  val laminar = "17.2.1"
+  val scala         = "3.8.4"
+  val scalaJs       = "1.22.0"
+  val scalaNative   = "0.5.13"
+  val scalaJavaTime = "2.7.0"
+  val munit         = "1.3.5"
+  val laminar       = "17.2.1"
 
 trait BaseModule extends ScalaModule:
   def scalaVersion  = Versions.scala
@@ -43,6 +46,14 @@ object columns extends Module:
       def munitVersion = Versions.munit
 
   object js extends ColumnsModule, BaseJsModule
+
+  object native extends ColumnsModule, ScalaNativeModule:
+    def scalaNativeVersion = Versions.scalaNative
+    def mvnDeps = Seq(mvn"io.github.cquiroz::scala-java-time::${Versions.scalaJavaTime}")
+
+    object test extends ScalaNativeTests, TestModule.Munit:
+      def munitVersion = Versions.munit
+      override def nativeEmbedResources = true
 
 /** Laminar rendering of a dataframe (Scala.js only). */
 object `columns-laminar` extends BaseJsModule, PublishSettings:
