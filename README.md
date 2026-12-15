@@ -62,7 +62,7 @@ val sales = DataFrame.readCSV[Sale]("sales.csv")
 The JVM and Scala Native accept a file path. On any platform you can pass an
 iterator of lines with `DataFrame.readCSV[Sale](text.linesIterator)`.
 
-## Use the result
+## Extract or display result data
 
 - `totals.toVector` returns the rows as named tuples.
 - `totals.values(col.total)` extracts just the totals as an `IndexedSeq[Int]`.
