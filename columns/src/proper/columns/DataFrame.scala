@@ -2196,10 +2196,7 @@ class DataFrame[T](
 
   def groupBy[F <: DataFrame.ColExpr](
       f: DataFrame.Ref[T] ?=> F
-  )[
-      Col <: String: {DataFrame.ColName[F], SubName[T]},
-      K <: AnyNamedTuple: DataFrame.Key[Col, T]
-  ]: DataFrame.GroupBy[K, T] =
+  )[Col <: String: {DataFrame.ColName[F], SubName[T]}]: DataFrame.GroupBy[FilterName[Col, T], T] =
     import scala.collection.mutable
     val ref = f(using DataFrame.Ref[T]())
     val name = ref.name
@@ -2246,27 +2243,24 @@ class DataFrame[T](
       DataFrame.GroupByImpl(outerDf, Left(buckets), dataIdx, keys, dcols)
     end packColls
 
-    type Name = Tuple.Head[Names[K]] & String
-    type Target = DataFrame.GroupBy[K, T]
-
     col.tag match
       case given ClassTag[t0] =>
-        val res: DataFrame.GroupBy[Single[Name, t0], T] =
+        val res: DataFrame.GroupBy[Single[Col, t0], T] =
           if col.isDense then
             val arr = data(dataIdx).asInstanceOf[IArray[t0]]
             val buckets = mutable.LinkedHashMap.empty[t0, mutable.BitSet]
             DataFrame.loop(arr)((elem, i) =>
               buckets.getOrElseUpdate(elem, mutable.BitSet.empty).add(i)
             )
-            packColls[Name, t0](buckets)
+            packColls[Col, t0](buckets)
           else
             val sparse = data(dataIdx).asInstanceOf[SparseArr[t0]]
             val buckets = mutable.LinkedHashMap.empty[t0, mutable.ArrayBuffer[Range]]
             DataFrame.loopRanges(sparse): (cell, from, limit) =>
               buckets.getOrElseUpdate(cell, mutable.ArrayBuffer.empty).addOne(from until limit)
-            packCollsSparse[Name, t0](buckets)
+            packCollsSparse[Col, t0](buckets)
           end if
-        res.asInstanceOf[Target]
+        res.asInstanceOf[DataFrame.GroupBy[FilterName[Col, T], T]]
     end match
   end groupBy
 
