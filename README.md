@@ -32,7 +32,7 @@ import proper.columns.DataFrame.*
 Run it with Scala CLI from the same directory.
 
 ```sh
-scala run Sales.scala columns/src --scala 3.8.4
+scala run Sales.scala columns/src --scala 3.9.0
 ```
 
 ```text
@@ -76,7 +76,7 @@ The test suites include examples of [joins](columns/test/src/proper/columns/OpsS
 
 ## Build from source
 
-The repository includes a Mill wrapper and uses Scala 3.8.4. Running the Native
+The repository includes a Mill wrapper and uses Scala 3.9.0. Running the Native
 tests also requires [Clang](https://scala-native.org/en/stable/user/setup.html).
 
 ```sh
