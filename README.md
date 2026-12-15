@@ -1,7 +1,8 @@
 # Proper Columns
 
-Proper Columns is a columnar dataframe library for Scala 3 on the JVM, Scala.js,
-and Scala Native. Each row has a Scala type, either a named tuple or a case class.
+Proper Columns is a dataframe library for Scala 3 on the JVM, Scala.js,
+and Scala Native. Data is stored in columns (i.e. a single row's data is spread across multiple columns). Each row has a product type, (either a named tuple or a case class) where each field is associated to an index in a column.
+
 The compiler checks column names and types at each step of a query.
 
 ## Example
