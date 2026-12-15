@@ -1,0 +1,7 @@
+out/
+.bsp/
+.metals/
+.scala-build/
+.idea/
+.vscode/
+.DS_Store

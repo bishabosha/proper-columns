@@ -1,0 +1,52 @@
+package build
+
+import mill.*
+import mill.javalib.publish.{Developer, License, PomSettings, VersionControl}
+import mill.scalalib.*
+import mill.scalajslib.*
+
+object Versions:
+  val scala   = "3.8.4"
+  val scalaJs = "1.22.0"
+  val munit   = "1.3.5"
+  val laminar = "17.2.1"
+
+trait BaseModule extends ScalaModule:
+  def scalaVersion  = Versions.scala
+  def scalacOptions = Seq("-deprecation", "-feature", "-unchecked")
+
+trait BaseJsModule extends BaseModule, ScalaJSModule:
+  def scalaJSVersion = Versions.scalaJs
+
+/** The version comes from the git tag (`v0.1.24` publishes `0.1.24`). */
+trait PublishSettings extends PublishModule, mill.util.VcsVersionModule:
+  def pomDescription: String
+  def pomSettings = PomSettings(
+    description = pomDescription,
+    organization = "io.github.bishabosha",
+    url = "https://github.com/bishabosha/proper-columns",
+    licenses = Seq(License.`Apache-2.0`),
+    versionControl = VersionControl.github("bishabosha", "proper-columns"),
+    developers = Seq(
+      Developer("bishabosha", "Jamie Thompson", "https://github.com/bishabosha")
+    )
+  )
+
+/** Typed columnar dataframes over named-tuple schemas. */
+object columns extends Module:
+  trait ColumnsModule extends BaseModule, PlatformScalaModule, PublishSettings:
+    def artifactName   = "proper-columns"
+    def pomDescription = "Typed columnar dataframes over named-tuple schemas"
+
+  object jvm extends ColumnsModule:
+    object test extends ScalaTests, TestModule.Munit:
+      def munitVersion = Versions.munit
+
+  object js extends ColumnsModule, BaseJsModule
+
+/** Laminar rendering of a dataframe (Scala.js only). */
+object `columns-laminar` extends BaseJsModule, PublishSettings:
+  def artifactName   = "proper-columns-laminar"
+  def pomDescription = "Laminar rendering for Proper Columns"
+  def moduleDeps     = Seq(columns.js)
+  def mvnDeps        = Seq(mvn"com.raquo::laminar::${Versions.laminar}")
